@@ -1,0 +1,208 @@
+---
+title: "LTS"
+output: html_document
+date: "2026-04-27"
+---
+
+```{r setup, include=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Installation des packages 
+
+```{r}
+# --- Installation des packages ----
+
+# install.packages(c("readxl","tseries","forecast","urca","ggplot2","gridExtra",gtsummary))
+library(readxl)
+library(tseries)
+library(forecast)
+library(urca)
+library(ggplot2)
+library(gridExtra)
+library(dplyr)
+library(gtsummary)
+
+```
+
+
+# PART I : THE DATA
+
+## Uploading and formatting 
+
+```{r}
+
+#Uploading
+auto <- read_excel("auto.xlsx", sheet = "valeurs_mensuelles", skip = 3, col_names = c("date","value"))
+
+# Formatting
+auto <- auto[!is.na(auto$value), ] #This removes blank rows or table footer rows (which are often found in INSEE files)
+auto$value <- as.numeric(auto$value)
+
+#Sort by date
+auto <- auto[order(auto$date), ]
+
+View(auto)
+```
+
+The data covers the period from January 1990 to February 2026. 
+
+```{r}
+auto %>% select(value) %>%
+  tbl_summary(
+    statistic = list(
+      all_continuous() ~ "{N_obs} obs, Min={min}, Max={max}, Moy={mean}"))
+```
+
+The column date is not in the date format yet. We create a time series object.
+
+## Conversion to time serie
+
+```{r}
+# Creation of the ts object (Jan 1990 to Feb 2026, monthly)
+ipi <- ts(auto$value, start = c(1990, 1), frequency = 12)
+
+cat("==========Statistics========= \n \n" )
+cat("Number of observations :", length(ipi), "\n")
+cat("Period :", start(ipi), "to", end(ipi), "\n")
+cat("Min:", min(ipi), " Max:", max(ipi), " Moy:", round(mean(ipi),2), "\n")
+```
+
+
+```{r}
+plot_ipi <- plot(ipi, main = "IPI Automotive industry (CVS-CJO) Base 100 = 2021",
+     ylab = "Indice", xlab = "", col = "red", lwd = 1.5)
+grid(col = "grey")
+```
+
+L'IPI automobile mesure le volume de production de l'industrie automobile française (NAF CL1), corrigé des effets saisonniers et des jours ouvrables. La série présente une tendance baissière de long terme (de ~140 en 2000 à ~100 en 2021), avec des chocs majeurs visibles : crise financière 2008-09, COVID avril 2020 (chute à 9.34 !) et pénurie de semi-conducteurs 2021-22.
+The series exhibits non-constant variance (due to multiplicative shocks). Log transformation stabilizes the variance and makes the shocks additive. 
+
+## Log transformation 
+
+```{r}
+lipi <- log(ipi)
+plot_lipi <- plot(lipi, main = "log(IPI) - Variance stabilisée",
+     ylab = "log(Indice)", xlab = "", col = "purple", lwd = 1.5)
+grid(col = "grey85")
+```
+
+We still have a shock in 2020. On n'a pas vraiment une tendance linéaire, la série semble osciller autour d'une constante. Vérifions cela : 
+
+```{r}
+time <- 1:length(lipi)
+reg<-lm(lipi~time)
+summary(reg)
+```
+La constante vaut 4 et est significative statisitquement et en pratique. La pente quant à elle est très faible $(-2 * 10^{-4})$ (non significativité pratique car le graphique suivant montre bien que la droite de régression est constante). Cependant, elle significative statistiquement donc nous allons dans un premier temps utiliser le cas "ct" dans le test adf. 
+
+```{r}
+plot(lipi)
+abline(reg, col="red")
+```
+Le test ADF nécessite repose sur l'hypothèse que les résidus sont des WN. Nous implémentons pour cela la fonction Qtests qui réalise le test de non corrélation des résidus.
+
+```{r}
+
+#Fonction pour le Qtest sur les résidus 
+Qtests <- function(series, k, fitdf=0) {
+  pvals <- apply(matrix(1:k), 1, FUN=function(l) {
+    pval <- if (l<=fitdf) NA else Box.test(series, lag=l, type="Ljung-Box", fitdf=fitdf)$p.value
+    return(c("lag"=l,"pval"=pval))
+  })
+  return(t(pvals))
+}
+```
+
+La fonction qui suit automatise la recherche du bon nombre de retards (lags) dans un test ADF en vérifiant l’absence d’autocorrélation des résidus.
+
+
+```{r warning=FALSE}
+
+adfTest_valid <- function(series, kmax, adftype){
+  k <- 0 
+  noautocorr <- 0
+  while (noautocorr==0){
+    cat(paste0("ADF with ",k," lag(s): residuals OK? "))
+    adf <- adfTest(series, lags=k, type=adftype)
+    pvals <- Qtests(adf@test$lm$residuals, 24, fitdf = length(adf@test$lm$coefficients))[,2] # Si les pvals sont toutes > 5%, les résidus sont blancs.
+    if (sum(pvals<0.05,na.rm=T)==0) {
+      noautocorr <- 1; cat("OK \n")
+    } else cat("nope \n")
+    k <- k+1
+  }
+  return(adf)
+}
+adf_log <- adfTest_valid(lipi,24,adftype="ct")
+adf_log
+```
+
+C'est stationnaire autour de la tendance à partir de 6 lags. Cependant, le test ADF réalisé à ce lag ne rejette pas l'hypothèse de racine unitaire. 
+
+Idem pour le cas c.
+
+```{r warning=FALSE}
+adfTest_valid(lipi,24,adftype="c")
+```
+Nous allons différencier la série toujours dans l'optique de la stationnariser.
+
+## Differenciation
+
+```{r}
+# Différenciation
+d_lipi<- diff(lipi)
+# Plot de la série différenciée 
+plot_dlipi<-plot(d_lipi, main = "diff(log(IPI)) - Série différenciée (taux de croissance mensuel)",
+     ylab = "Δ log(Indice)", xlab = "", col = "blue", lwd = 1.2)
+abline(h = 0, col = "red", lty = 2)
+grid(col = "grey85")
+```
+
+The serie is centered and seems stationnary. Let's check it. 
+
+### ADF tests
+
+```{r warning=FALSE}
+adf_dlog <- adfTest_valid(d_lipi,24,adftype="nc")
+adf_dlog
+```
+Our serie is stationnary.
+
+### KPSS and Phillips–Perron tests
+
+```{r warning=FALSE}
+cat("\n--- KPSS test on diff(log(IPI)) ---\n")
+kpss.test(d_lipi, null = "Level")
+```
+
+p-value > 0.05 so we don't reject H0. The serie is stationnary.
+
+```{r warning=FALSE}
+cat("\n--- PP test on diff(log(IPI)) ---\n")
+
+pp.test(d_lipi)
+```
+
+p-value <0.05, on rejette H0 : the serie is stationnary.
+
+### Combined graphs
+
+```{r}
+plot(cbind(ipi,lipi, d_lipi))
+```
+
+# PART II : ARMA models
+
+```{r}
+par(mfrow = c(1, 2))
+acf(d_lipi,24);pacf(d_lipi, 24)
+
+```
+
+qmax = 2
+pmax = 3 
+
+```{r}
+
+```
+
